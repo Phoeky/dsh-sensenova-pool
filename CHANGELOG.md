@@ -3,6 +3,16 @@
 本文件记录本插件的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0] - 2026-11-27
+
+### 新增
+
+- **生图与 `/v1/*` 通用接口透传**：本地回环接口不再只处理 `/v1/chat/completions`，现已支持将 `sensenova-u1.5-lite` 等生图模型使用的 `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 及其他合法 `/v1/*` 端点透传至上游。
+- **原样请求体与多格式兼容**：透传路径直接转发原始字节与 `Content-Type`，同时兼容商汤 JSON（`images/image_url`、`watermark`、`prompt_extend` 等）与 `multipart/form-data` 二进制表单上传，不经对话请求体清洗。
+- **完整复用多 Key 轮换池**：透传请求同样自动替换真实上游 Key，遇 `429` / `5xx` 自动换 Key 重发，全池限流继续对外屏蔽为 `503 + Retry-After`。
+- **生图独立超时保护**：`/v1/images/*` 默认单次上游请求超时至少为 180 秒（支持 `imageRequestTimeoutMs` 覆盖），避免高分辨率出图被对话默认 60 秒超时误杀。
+- **路径安全边界校验**：严格校验拼接后的上游 URL 同源且不越出基准路径，拦截 `..`、`%2e%2e`、`//` 等路径遍历与非 `/v1/` 路由。
+
 ## [1.2.0] - 2026-11-20
 
 ### 修复

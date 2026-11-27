@@ -220,7 +220,7 @@ sk-cccccccccccccccccccccccccccccc
 
 | 字段 | 示例 | 说明 |
 |---|---|---|
-| 接口地址 | `http://127.0.0.1:51234/v1` | OpenAI 兼容，`/chat/completions`、`/models` 都支持，流式/非流式都行 |
+| 接口地址 | `http://127.0.0.1:51234/v1` | OpenAI 兼容，支持 `/chat/completions`、`/models` 及 `/images/generations`、`/images/edits` 等 `/v1/*` 接口透传，均走多 Key 轮换 |
 | API Key | `sk-dsh-…` | 填进 `Authorization: Bearer` 即可 |
 
 任何 OpenAI 客户端都可以直接用它，例如：

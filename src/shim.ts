@@ -109,6 +109,13 @@ export interface ShimOptions {
    * 一眼就能定位。默认关闭（体积大且可能含用户内容），由 e2e / 排障时显式打开。
    */
   debugRequestOn400?: boolean;
+  /**
+   * 图像接口（`/v1/images/*`）单次上游请求超时（毫秒）。
+   *
+   * 生图/图生图（如 `sensenova-u1.5-lite`）是非流式长耗时请求，默认至少 180 秒，
+   * 避免高分辨率出图在对话默认的 60 秒被误判超时并重复重试。
+   */
+  imageRequestTimeoutMs?: number;
 }
 
 export interface Shim {
@@ -190,12 +197,16 @@ export function createShim(options: ShimOptions): Shim {
         return;
       }
 
-      const url = (req.url ?? '/').split('?')[0];
-      if (req.method === 'GET' && (url === '/healthz' || url === '/healthz/')) {
+      const rawUrl = req.url ?? '/';
+      const queryIndex = rawUrl.indexOf('?');
+      const pathname = queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl;
+      const search = queryIndex >= 0 ? rawUrl.slice(queryIndex) : '';
+
+      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/healthz/')) {
         writeJson(res, 200, { ok: true, ...pool.summary() });
         return;
       }
-      if (req.method === 'GET' && (url === '/v1/models' || url === '/v1/models/')) {
+      if (req.method === 'GET' && (pathname === '/v1/models' || pathname === '/v1/models/')) {
         writeJson(res, 200, {
           object: 'list',
           data: catalog.current().map((model) => ({
@@ -207,11 +218,20 @@ export function createShim(options: ShimOptions): Shim {
         });
         return;
       }
-      if (req.method === 'POST' && (url === '/v1/chat/completions' || url === '/v1/chat/completions/')) {
+      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/chat/completions/')) {
         await chatCompletions(req, res);
         return;
       }
-      writeError(res, 404, 'not_found', `no such route: ${req.method} ${url}`);
+      // 其他 /v1/* 端点（如生图模型 sensenova-u1.5-lite 的 /v1/images/generations、
+      // /v1/images/edits 等）：保持原始请求体与 Content-Type 原样透传并走 key 轮换池。
+      if (pathname.startsWith('/v1/') && isAllowedPassthroughMethod(req.method)) {
+        const target = resolveUpstreamPassthroughUrl(upstreamBaseUrl, pathname, search);
+        if (target !== null) {
+          await passthrough(req, res, target.url, target.subpath);
+          return;
+        }
+      }
+      writeError(res, 404, 'not_found', `no such route: ${req.method} ${pathname}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       options.logger?.error(`sensenova-pool shim: ${message}`);
@@ -340,6 +360,118 @@ export function createShim(options: ShimOptions): Shim {
       if (!sawDone && res.writable) res.end('data: [DONE]\n\n');
     });
     stream.pipe(res);
+  }
+
+  /**
+   * 透传非 chat 的 `/v1/*` 请求（生图 / 图生图等）到上游，并复用 key 轮换池。
+   *
+   * 不解析、不改写原始请求体（同时兼容 JSON 与 multipart/form-data），
+   * 读入 Buffer 后可在 429 / 5xx 切换下一把 key 时安全重发。
+   */
+  async function passthrough(
+    req: IncomingMessage,
+    res: ServerResponse,
+    upstreamUrl: string,
+    subpath: string,
+  ): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    const rawBody = hasBody ? await readBody(req) : undefined;
+
+    const isImageRoute = subpath === '/images' || subpath.startsWith('/images/');
+    const effectiveRotation: RotationOptions = isImageRoute
+      ? {
+          ...rotation,
+          requestTimeoutMs:
+            options.imageRequestTimeoutMs ??
+            Math.max(rotation.requestTimeoutMs, DEFAULT_IMAGE_REQUEST_TIMEOUT_MS),
+        }
+      : rotation;
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const result = await requestWithRotation(
+      pool,
+      effectiveRotation,
+      (apiKey, signal) =>
+        fetch(upstreamUrl, {
+          method,
+          headers: buildPassthroughHeaders(req, apiKey),
+          body: rawBody !== undefined && rawBody.length > 0 ? new Uint8Array(rawBody) : undefined,
+          signal,
+        }),
+      {
+        onAttemptFailed: (log) => {
+          options.logger?.warn(
+            `sensenova-pool: key ${log.keyId} ${log.kind} (${log.status}) — ${log.message}`,
+          );
+          options.onAttemptFailed?.(log);
+        },
+        signal: controller.signal,
+      },
+    );
+
+    if (!result.ok) {
+      if (controller.signal.aborted) {
+        if (!res.headersSent) res.statusCode = 499;
+        res.end();
+        return;
+      }
+      if (options.debugRequestOn400 && result.error.status === 400) {
+        const preview = formatDebugBodyPreview(req.headers['content-type'], rawBody);
+        options.logger?.warn(
+          `sensenova-pool: 上游 400（${result.error.message}），透传 ${method} ${subpath} 请求体：${preview}`,
+        );
+      }
+      writeError(
+        res,
+        outwardStatus(result.error),
+        result.error.kind,
+        summarizeFailure(result.error.message, result.attempts),
+        result.error.kind === 'rate_limit' ? retryAfterSeconds(pool) : undefined,
+      );
+      return;
+    }
+
+    const upstream = result.response;
+    const contentType = upstream.headers.get('content-type');
+
+    if (contentType?.toLowerCase().includes('text/event-stream') && upstream.body) {
+      res.writeHead(upstream.status, {
+        'content-type': contentType,
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+        'x-sensenova-pool-key': result.keyId,
+        'x-sensenova-pool-attempts': String(result.attempts),
+      });
+      const stream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      stream.on('error', (error: Error) => {
+        options.logger?.warn(`sensenova-pool: upstream stream failed mid-flight: ${error.message}`);
+        if (res.writable) res.end();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    const outHeaders: Record<string, string> = {
+      'x-sensenova-pool-key': result.keyId,
+      'x-sensenova-pool-attempts': String(result.attempts),
+    };
+    if (contentType) outHeaders['content-type'] = contentType;
+
+    if (method === 'HEAD' || upstream.status === 204) {
+      res.writeHead(upstream.status, outHeaders);
+      res.end();
+      return;
+    }
+
+    const payload = Buffer.from(await upstream.arrayBuffer());
+    res.writeHead(upstream.status, outHeaders);
+    res.end(payload);
   }
 
   return {
@@ -478,6 +610,99 @@ function writeError(
   });
   res.writeHead(status, headers);
   res.end(payload);
+}
+
+const DEFAULT_IMAGE_REQUEST_TIMEOUT_MS = 180_000;
+
+const ALLOWED_PASSTHROUGH_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
+
+const PASSTHROUGH_REQUEST_HEADERS = [
+  'content-type',
+  'accept',
+  'openai-beta',
+  'anthropic-version',
+  'anthropic-beta',
+  'x-request-id',
+] as const;
+
+function isAllowedPassthroughMethod(method: string | undefined): boolean {
+  return typeof method === 'string' && ALLOWED_PASSTHROUGH_METHODS.has(method.toUpperCase());
+}
+
+/**
+ * 将本地 `/v1/...` 路径安全拼接到当前上游根地址，防御路径遍历与跨主机逃逸。
+ */
+function resolveUpstreamPassthroughUrl(
+  upstreamBaseUrl: string,
+  pathname: string,
+  search: string,
+): { url: string; subpath: string } | null {
+  if (!pathname.startsWith('/v1/')) return null;
+  const rawSubpath = pathname.slice(3); // 保留开头的 "/"
+  const subpath = rawSubpath.replace(/\/+$/, '');
+  if (subpath.length <= 1) return null;
+  if (/[\u0000-\u001f\u007f\\]/.test(subpath)) return null;
+  if (subpath.includes('//')) return null;
+
+  for (const segment of subpath.slice(1).split('/')) {
+    if (!segment || segment === '.' || segment === '..') return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\u0000')
+    ) {
+      return null;
+    }
+  }
+
+  const baseTrimmed = upstreamBaseUrl.replace(/\/+$/, '');
+  const candidate = `${baseTrimmed}${subpath}${search}`;
+  try {
+    const baseParsed = new URL(baseTrimmed);
+    const targetParsed = new URL(candidate);
+    if (targetParsed.origin !== baseParsed.origin) return null;
+    const basePath = baseParsed.pathname.replace(/\/+$/, '');
+    if (basePath.length > 0 && targetParsed.pathname !== basePath && !targetParsed.pathname.startsWith(`${basePath}/`)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  return { url: candidate, subpath };
+}
+
+function buildPassthroughHeaders(req: IncomingMessage, apiKey: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${apiKey}`,
+  };
+  for (const name of PASSTHROUGH_REQUEST_HEADERS) {
+    const value = req.headers[name];
+    if (typeof value === 'string' && value.length > 0) {
+      headers[name] = value;
+    } else if (Array.isArray(value) && value.length > 0) {
+      headers[name] = value.join(', ');
+    }
+  }
+  return headers;
+}
+
+function formatDebugBodyPreview(contentType: string | string[] | undefined, rawBody: Buffer | undefined): string {
+  if (!rawBody || rawBody.length === 0) return '(empty)';
+  const ct = Array.isArray(contentType) ? contentType.join(', ') : (contentType ?? '');
+  if (/\bjson\b/i.test(ct) || /^text\//i.test(ct)) {
+    const text = rawBody.toString('utf8');
+    return text.length > 2000 ? `${text.slice(0, 2000)}…（共 ${rawBody.length} 字节）` : text;
+  }
+  return `<${ct || 'binary'}, ${rawBody.length} bytes>`;
 }
 
 export { DEFAULT_BASE_URL };

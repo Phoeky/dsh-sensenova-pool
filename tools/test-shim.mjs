@@ -422,5 +422,238 @@ console.log('\n[shim] 上游 400 时记录实际发出的请求体（排障开�
   await shim.close();
 }
 
+console.log('\n[shim] 生图模型（sensenova-u1.5-lite）文生图与图生图原样透传 + 429 自动换 Key');
+{
+  const pool = new KeyPool(['sk-img1', 'sk-img2'], { maxConcurrency: 4 });
+  const catalog = new ModelCatalog();
+  const shim = createShim({ pool, catalog, baseUrl: UPSTREAM });
+  await shim.ready;
+  const base = shim.baseUrl();
+
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('token.sensenova.cn')) {
+      const auth = init.headers?.authorization ?? '';
+      const bodyBuf = init.body ? Buffer.from(init.body) : Buffer.alloc(0);
+      seen.push({ url: String(url), method: init.method, headers: init.headers, bodyBuf });
+
+      // 文生图：首把 key 模拟 429，验证换第二把 key 后原样重发成功。
+      if (String(url).endsWith('/images/generations')) {
+        if (auth === 'Bearer sk-img1') {
+          return new Response(
+            JSON.stringify({ error: { message: 'rate limit', type: 'rate_limit_error' } }),
+            { status: 429, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ created: 1700000000, data: [{ b64_json: 'iVBORw0KGgo=', revised_prompt: 'ok' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      // 图生图：支持 JSON 与 multipart/form-data 原样透传。
+      if (String(url).endsWith('/images/edits')) {
+        return new Response(
+          JSON.stringify({ created: 1700000001, data: [{ url: 'https://example.invalid/edited.png' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      // 任意 /v1/* GET（带查询参数）透传。
+      if (String(url).includes('/images/tasks/t-1?detail=1')) {
+        return new Response(JSON.stringify({ id: 't-1', status: 'succeeded' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    return realFetch(url, init);
+  };
+
+  // 1) 文生图（JSON + 429 轮换）
+  const genPayload = JSON.stringify({
+    model: 'sensenova-u1.5-lite',
+    prompt: '一只海獭宝宝漂浮在平静海面上',
+    n: 1,
+    size: '1024x1024',
+    output_format: 'png',
+    response_format: 'b64_json',
+    watermark: false,
+    prompt_extend: true,
+    metadata: { keep: 'passthrough-untouched' },
+  });
+  const genRes = await realFetch(`${base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+    body: genPayload,
+  });
+  const genJson = await genRes.json();
+  check('文生图 429 换 Key 后返回 200', genRes.status === 200, String(genRes.status));
+  check('文生图返回上游 data', genJson?.data?.[0]?.b64_json === 'iVBORw0KGgo=');
+  check('文生图经历 2 次尝试', genRes.headers.get('x-sensenova-pool-attempts') === '2', String(genRes.headers.get('x-sensenova-pool-attempts')));
+  check('文生图两次都发往正确上游 URL', seen.length === 2 && seen.every((s) => s.url === `${UPSTREAM}/images/generations`));
+  check('文生图使用真实上游 Key 而非本地对外 Key', seen[0].headers.authorization === 'Bearer sk-img1' && seen[1].headers.authorization === 'Bearer sk-img2');
+  check('文生图请求体逐字节原样透传（含 metadata 等非 chat 字段）', seen[1].bodyBuf.toString('utf8') === genPayload);
+
+  // 2) 图生图（SenseNova JSON images/image_url 格式 + 尾斜杠）
+  const editJsonPayload = JSON.stringify({
+    model: 'sensenova-u1.5-lite',
+    images: [{ image_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+    prompt: '将背景改为雪山',
+    size: 'auto',
+    watermark: false,
+    prompt_extend: true,
+  });
+  const editJsonRes = await realFetch(`${base}/v1/images/edits/`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+    body: editJsonPayload,
+  });
+  const editJsonBody = await editJsonRes.json();
+  const editJsonReq = seen[seen.length - 1];
+  check('JSON 图生图返回 200', editJsonRes.status === 200, String(editJsonRes.status));
+  check('JSON 图生图去掉多余尾斜杠', editJsonReq.url === `${UPSTREAM}/images/edits`, editJsonReq.url);
+  check('JSON 图生图请求体原样透传', editJsonReq.bodyBuf.toString('utf8') === editJsonPayload);
+  check('JSON 图生图返回上游 URL', editJsonBody?.data?.[0]?.url === 'https://example.invalid/edited.png');
+
+  // 3) 图生图（multipart/form-data 二进制表单原样透传）
+  const boundary = '----SenseNovaBoundary7MA4YWxkTrZu0gW';
+  const binaryPngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+  const multipartBody = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nsensenova-u1.5-lite\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="src.png"\r\nContent-Type: image/png\r\n\r\n`),
+    binaryPngHeader,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  const editMultiRes = await realFetch(`${base}/v1/images/edits`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${shim.token()}`,
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    },
+    body: multipartBody,
+  });
+  await editMultiRes.text();
+  const editMultiReq = seen[seen.length - 1];
+  check('multipart 图生图返回 200', editMultiRes.status === 200, String(editMultiRes.status));
+  check(
+    'multipart Content-Type 保留 boundary',
+    editMultiReq.headers['content-type'] === `multipart/form-data; boundary=${boundary}`,
+    String(editMultiReq.headers['content-type']),
+  );
+  check('multipart 二进制字节完整未损坏', editMultiReq.bodyBuf.equals(multipartBody));
+
+  // 4) 带查询参数的 GET 透传
+  const getTaskRes = await realFetch(`${base}/v1/images/tasks/t-1?detail=1`, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${shim.token()}` },
+  });
+  const getTaskJson = await getTaskRes.json();
+  check('GET 查询参数透传 200', getTaskRes.status === 200 && getTaskJson.status === 'succeeded', String(getTaskRes.status));
+
+  // 5) 安全边界：路径遍历与非 /v1 路由必须拒为 404，不得打向上游
+  const countBeforeBad = seen.length;
+  const { request } = await import('node:http');
+  const port = new URL(base).port;
+  const rawHit = (path, method = 'GET') =>
+    new Promise((resolve) => {
+      const req = request(
+        { host: '127.0.0.1', port, path, method, headers: { authorization: `Bearer ${shim.token()}` } },
+        (r) => { r.resume(); resolve(r.statusCode); },
+      );
+      req.on('error', () => resolve(-1));
+      req.end();
+    });
+  check('非 /v1 未知路径返回 404', (await rawHit('/unknown')) === 404);
+  check('/v1/ 空子路径返回 404', (await rawHit('/v1/')) === 404);
+  check('路径遍历 .. 返回 404', (await rawHit('/v1/../secret', 'POST')) === 404);
+  check('URL 编码路径遍历 %2e%2e 返回 404', (await rawHit('/v1/%2e%2e/secret', 'POST')) === 404);
+  check('双斜杠路径返回 404', (await rawHit('/v1//evil.example/x', 'POST')) === 404);
+  check('非法路径全部被拦截，未向外部发请求', seen.length === countBeforeBad, `${seen.length} vs ${countBeforeBad}`);
+
+  globalThis.fetch = realFetch;
+  await shim.close();
+}
+
+console.log('\n[shim] 生图透传全池 429 同样屏蔽为 503 + Retry-After');
+{
+  const pool = new KeyPool(['sk-img-only'], { maxConcurrency: 4, baseCooldownMs: 100 });
+  const catalog = new ModelCatalog();
+  const shim = createShim({
+    pool,
+    catalog,
+    baseUrl: UPSTREAM,
+    rotation: { maxAttempts: 2, acquireTimeoutMs: 5000 },
+  });
+  await shim.ready;
+  const base = shim.baseUrl();
+
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('token.sensenova.cn')) {
+      return new Response(
+        JSON.stringify({ error: { message: 'image rpm exhausted', type: 'rate_limit_error' } }),
+        { status: 429, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return realFetch(url, init);
+  };
+
+  const res = await realFetch(`${base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'sensenova-u1.5-lite', prompt: 'cat' }),
+  });
+  const body = await res.json();
+  check('生图全池 429 上层收到 503', res.status === 503, String(res.status));
+  check('生图 503 带 Retry-After', res.headers.get('retry-after') !== null);
+  check('生图错误体为 OpenAI 形状', typeof body?.error?.message === 'string');
+
+  globalThis.fetch = realFetch;
+  await shim.close();
+}
+
+console.log('\n[shim] 生图接口默认使用比对话更宽裕的超时，不因 chat 的短超时被误杀');
+{
+  const pool = new KeyPool(['sk-img-slow'], { maxConcurrency: 4 });
+  const catalog = new ModelCatalog();
+  const shim = createShim({
+    pool,
+    catalog,
+    baseUrl: UPSTREAM,
+    rotation: { requestTimeoutMs: 80, maxAttempts: 1 },
+  });
+  await shim.ready;
+  const base = shim.baseUrl();
+
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('token.sensenova.cn')) {
+      // 模拟 150ms 耗时（超过 chat 的 80ms，但远低于生图默认的 180s）。
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 150);
+        init.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('aborted'));
+        }, { once: true });
+      });
+      return new Response(JSON.stringify({ data: [{ url: 'https://example.invalid/ok.png' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return realFetch(url, init);
+  };
+
+  const res = await realFetch(`${base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'sensenova-u1.5-lite', prompt: '4k landscape' }),
+  });
+  await res.text();
+  check('生图超过 chat 短超时仍正常返回 200', res.status === 200, String(res.status));
+
+  globalThis.fetch = realFetch;
+  await shim.close();
+}
+
 console.log(`\n=== ${pass} passed, ${fail} failed ===\n`);
 process.exit(fail === 0 ? 0 : 1);
