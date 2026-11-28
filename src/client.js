@@ -293,10 +293,11 @@ window.__ModuleLoader__.load({
       const [adminKey, setAdminKey] = React.useState(undefined);
       const [tested, setTested] = React.useState({});
       const [copied, setCopied] = React.useState('');
-      // 正在编辑窗口/输出上限的模型 id 与草稿值（点「保存」才写回）。
+      // 正在编辑窗口/输出上限/识图能力的模型 id 与草稿值（点「保存」才写回）。
       const [limitEditing, setLimitEditing] = React.useState('');
       const [limitWindow, setLimitWindow] = React.useState('');
       const [limitOutput, setLimitOutput] = React.useState('');
+      const [limitSupportsImages, setLimitSupportsImages] = React.useState(false);
 
       const load = React.useCallback(async () => {
         try {
@@ -386,30 +387,32 @@ window.__ModuleLoader__.load({
         setLimitEditing(model.id);
         setLimitWindow(formatTokens(model.contextWindow));
         setLimitOutput(formatTokens(model.maxTokens));
+        setLimitSupportsImages(model.supportsImages === true);
       };
 
       const closeLimits = () => {
         setLimitEditing('');
       };
 
-      const limitsPayload = (model, contextWindow, maxTokens) => ({
+      const limitsPayload = (model, contextWindow, maxTokens, supportsImages) => ({
         action: 'set-model-limits',
         id: model.id,
         contextWindow: String(contextWindow).trim(),
         maxTokens: String(maxTokens).trim(),
+        supportsImages,
       });
 
       const submitLimits = (model) =>
         run('limits', async () => {
-          await postJson(`${base}/keys`, limitsPayload(model, limitWindow, limitOutput), adminKey);
+          await postJson(`${base}/keys`, limitsPayload(model, limitWindow, limitOutput, limitSupportsImages), adminKey);
           closeLimits();
           return t('limitsSaved', { id: model.id });
         });
 
       const resetLimits = (model) =>
         run('limits', async () => {
-          // 两个字段传空 = 恢复默认（服务端会归一成「不存覆盖」）。
-          await postJson(`${base}/keys`, limitsPayload(model, '', ''), adminKey);
+          // 字段传空 / null = 恢复默认（服务端会归一成「不存覆盖」）。
+          await postJson(`${base}/keys`, limitsPayload(model, '', '', null), adminKey);
           closeLimits();
           return t('limitsReset', { id: model.id });
         });
@@ -600,6 +603,9 @@ window.__ModuleLoader__.load({
                               h('span', { key: 'id', style: { ...codeStyle, flex: '1 1 auto', wordBreak: 'break-all' } }, model.id),
                             ],
                           ),
+                          model.supportsImages === true
+                            ? h('span', { key: 'visionBadge', style: { ...hintStyle, color: labelSecondary, flex: '0 0 auto' } }, t('limitsVisionBadge'))
+                            : null,
                           model.overridden === true
                             ? h('span', { key: 'badge', style: { ...hintStyle, color: labelSecondary, flex: '0 0 auto' } }, t('limitsCustom'))
                             : null,
@@ -648,6 +654,35 @@ window.__ModuleLoader__.load({
                               }),
                               h('p', { key: 'mtHint', style: fieldHintStyle },
                                 t('limitsDefaultHint', { value: describeTokens(model.defaults?.maxTokens) })),
+                              h(
+                                'label',
+                                {
+                                  key: 'visionLabel',
+                                  style: {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    fontSize: 13,
+                                    color: labelPrimary,
+                                    cursor: 'pointer',
+                                    marginTop: 4,
+                                  },
+                                },
+                                [
+                                  h('input', {
+                                    key: 'vision',
+                                    type: 'checkbox',
+                                    checked: limitSupportsImages === true,
+                                    disabled: busy,
+                                    onChange: (event) => setLimitSupportsImages(event.target.checked),
+                                  }),
+                                  h('span', { key: 'visionText' }, t('limitsSupportsImages')),
+                                ],
+                              ),
+                              h('p', { key: 'visionHint', style: fieldHintStyle },
+                                t('limitsSupportsImagesHint', {
+                                  value: model.defaults?.supportsImages === true ? t('limitsEnabled') : t('limitsDisabled'),
+                                })),
                               h('div', { key: 'actions', style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 2 } }, [
                                 h('button', { key: 'reset', type: 'button', style: smallButtonStyle, disabled: busy, onClick: () => resetLimits(model) }, t('limitsResetButton')),
                                 h('button', { key: 'cancel', type: 'button', style: smallButtonStyle, disabled: busy, onClick: closeLimits }, t('cancel')),
@@ -712,7 +747,7 @@ window.__ModuleLoader__.load({
       epUpstream: 'Upstream',
       keysTitle: 'Key pool',
       modelsTitle: 'Models in the picker',
-      modelsHint: '{count} of {total} models are shown. Context window and max output are editable per model — clear a field to restore the default.',
+      modelsHint: '{count} of {total} models are shown. Context window, max output, and vision support are editable per model.',
       modelsAllHidden: 'Every model is hidden — the picker will be empty until you re-enable one.',
       modelsEmpty: 'No models yet. Add a key and refresh the list.',
       modelShown: '{id} is now shown',
@@ -720,11 +755,16 @@ window.__ModuleLoader__.load({
       limitsEdit: 'Settings',
       limitsWindow: 'Context window',
       limitsOutput: 'Max output tokens',
+      limitsSupportsImages: 'Support vision (image input)',
+      limitsSupportsImagesHint: 'Default: {value}. Enable only when the model accepts image input.',
+      limitsVisionBadge: 'Vision',
+      limitsEnabled: 'enabled',
+      limitsDisabled: 'disabled',
       limitsDefaultHint: 'Default {value}. Accepts 1M / 128K; clear the field to restore it.',
       limitsSave: 'Save',
       limitsResetButton: 'Restore default',
-      limitsReset: 'Restored default limits for {id}',
-      limitsSaved: 'Saved limits for {id}',
+      limitsReset: 'Restored default settings for {id}',
+      limitsSaved: 'Saved settings for {id}',
       limitsCustom: '(custom)',
       cancel: 'Cancel',
     };
@@ -772,18 +812,23 @@ window.__ModuleLoader__.load({
       epUpstream: '上游地址',
       keysTitle: 'Key 池',
       modelsTitle: '下拉中的模型',
-      modelsHint: '共 {total} 个模型，当前展示 {count} 个。窗口与最大输出可逐模型修改（清空输入框即恢复默认）。',
+      modelsHint: '共 {total} 个模型，当前展示 {count} 个。窗口、最大输出与识图能力可逐模型修改。',
       modelsAllHidden: '所有模型都被隐藏了，模型选择器会是空的 —— 至少勾回一个。',
       modelsEmpty: '还没有模型，请先添加 key 并刷新列表。',
       limitsEdit: '设置',
       limitsWindow: '上下文窗口',
       limitsOutput: '最大输出 token 数',
+      limitsSupportsImages: '支持识图（图片输入）',
+      limitsSupportsImagesHint: '默认{value}；仅在确认模型实际支持图片输入时勾选。',
+      limitsVisionBadge: '识图',
+      limitsEnabled: '开启',
+      limitsDisabled: '关闭',
 
       limitsDefaultHint: '默认 {value}，支持 1M / 128K 写法，留空即恢复默认。',
       limitsSave: '保存',
       limitsResetButton: '恢复默认',
-      limitsReset: '已恢复 {id} 的默认窗口',
-      limitsSaved: '已保存 {id} 的窗口设置',
+      limitsReset: '已恢复 {id} 的默认设置',
+      limitsSaved: '已保存 {id} 的模型设置',
       limitsCustom: '（自定义）',
       cancel: '取消',
       modelShown: '已展示 {id}',

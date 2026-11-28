@@ -10,6 +10,9 @@ export function resolveRetryPolicy() {
   };
 }
 
-export function resolveImageAttachmentAccess() {
-  return undefined;
+export function resolveImageAttachmentAccess(attachments, mapHostPath, ref) {
+  if (!attachments || !ref) return undefined;
+  const hostPath = typeof ref.hostPath === 'string' ? ref.hostPath : undefined;
+  const mapped = hostPath && typeof mapHostPath === 'function' ? mapHostPath(hostPath) : hostPath;
+  return { attachments, mapped, ref };
 }

@@ -40,7 +40,9 @@ export interface StatusProvider {
     contextWindow: number;
     maxTokens: number;
     /** 目录给出的默认值（可能已被基线覆盖上游），供「恢复默认」与占位提示。 */
-    defaults: { contextWindow: number; maxTokens: number };
+    defaults: { contextWindow: number; maxTokens: number; supportsImages?: boolean };
+    /** 生效值：是否支持图片输入（识图，含用户在设置页里的覆盖）。 */
+    supportsImages?: boolean;
     /** 是否被用户自定义覆盖。 */
     overridden: boolean;
     enabled: boolean;
@@ -88,8 +90,11 @@ export interface RouteDeps {
   onKeysChanged(): Promise<void>;
   /** 模型可见性发生变更后回调（收到完整的「被隐藏」列表）。 */
   onModelsChanged(disabled: string[]): Promise<void>;
-  /** 某个模型的窗口/输出上限发生变更；两字段都缺省表示恢复默认。 */
-  onModelLimitsChanged(id: string, limits: { contextWindow?: number; maxTokens?: number }): Promise<void>;
+  /** 某个模型的窗口/输出上限/识图能力覆盖发生变更；全部字段缺省表示恢复默认。 */
+  onModelLimitsChanged(
+    id: string,
+    limits: { contextWindow?: number; maxTokens?: number; supportsImages?: boolean },
+  ): Promise<void>;
   /**
    * 上游端点发生变更（'cn' | 'intl'）。
    *
@@ -396,9 +401,23 @@ export function registerKeyRoutes(ctx: any, deps: RouteDeps, routeBase = ROUTE_B
             return;
           }
 
+          let supportsImages: boolean | undefined;
+          if (body?.supportsImages !== undefined && body?.supportsImages !== null && body?.supportsImages !== '') {
+            if (typeof body.supportsImages !== 'boolean') {
+              sendJson(res, 400, { error: '支持识图必须是布尔值（留空或 null 表示恢复默认）' });
+              return;
+            }
+            supportsImages = body.supportsImages;
+          }
+
+          const defaultSupportsImages = target.defaults.supportsImages;
           await deps.onModelLimitsChanged(id, {
             contextWindow: contextWindow === target.defaults.contextWindow ? undefined : contextWindow,
             maxTokens: maxTokens === target.defaults.maxTokens ? undefined : maxTokens,
+            supportsImages:
+              supportsImages !== undefined && defaultSupportsImages !== undefined && supportsImages === defaultSupportsImages
+                ? undefined
+                : supportsImages,
           });
           sendJson(res, 200, { id, models: deps.status.models() });
           return;

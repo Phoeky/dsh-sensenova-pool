@@ -62,6 +62,8 @@ check('保存/取消/恢复默认三个动作齐全',
 check('保存前只改草稿（value 受控）', code.includes('value: limitWindow') && code.includes('value: limitOutput'));
 check('输入框是文本框（才输得进 1M / 128K）', code.includes("inputMode: 'numeric'") && !code.includes("type: 'number'"));
 check('提示里说明支持 1M / 128K', code.includes('1M / 128K'));
+check('模型设置包含「支持识图」勾选框', code.includes("t('limitsSupportsImages')") && code.includes('checked: limitSupportsImages === true'));
+check('模型设置保存时透传 supportsImages', code.includes('supportsImages,'));
 
 console.log('\n[client] 双站独立管理');
 check('不调用 set-endpoint 接口', !code.includes("action: 'set-endpoint'"));

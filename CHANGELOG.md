@@ -3,6 +3,19 @@
 本文件记录本插件的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-11-28
+
+### 新增
+
+- **模型设置支持逐模型勾选「支持识图」**：设置页「下拉中的模型 → 设置」面板新增「支持识图（图片输入）」勾选框，支持按模型覆盖识图能力并持久化保存，模型主行同步展示「识图」标识，点「恢复默认」可一并恢复窗口、最大输出与识图默认值。
+- **默认开启已实测视觉模型**：真机实测确认 `deepseek-flash`、`kimi-k3`、`sensenova-6.8-flash`、`sensenova-6.8-flash-lite` 均支持图片输入，默认勾选识图并防止上游 `/v1/models` 漏报 `input_modalities` 时被覆盖为关闭。
+
+### 修复
+
+- **修复所有 DSH 版本下带图请求必失败**：向 `PiAiAdapter` 传入宿主 `resolveAttachments` 与 `resolveImageAccess`，不再在组装带图请求时抛出 `pi-ai image input requires the durable attachment service (UNSUPPORTED_CONTENT)`。
+- **修复 DSH 0.2.3+ 带图请求报 `INVALID_ATTACHMENT_REF`**（[#7](https://github.com/Phoeky/dsh-sensenova-pool/issues/7)）：补全跨 `0.2.2` / `0.2.3+` 兼容的 `REQUEST_IMAGE_BUDGETS` 字段（`maxImageBytes`、`requestImageBudgetCount: 14`、`maxRequestImages`、`imageOffloadCountQuantum`），避免缺少除数产生 `NaN`。
+- **加固目录模态解析**：上游 `/v1/models` 省略 `input_modalities` 或 `supported_features` 时回退到内置基线，不再误将视觉/推理模型重置为 `false`。
+
 ## [1.3.0] - 2026-11-27
 
 ### 新增

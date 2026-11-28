@@ -29,8 +29,8 @@ const ctx = {
 
 const pool = new KeyPool([], {});
 const modelRows = [
-  { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', contextWindow: 1048576, maxTokens: 65536, defaults: { contextWindow: 1048576, maxTokens: 65536 }, overridden: false, enabled: true },
-  { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1048576, maxTokens: 131072, defaults: { contextWindow: 1048576, maxTokens: 131072 }, overridden: false, enabled: true },
+  { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', contextWindow: 1048576, maxTokens: 65536, defaults: { contextWindow: 1048576, maxTokens: 65536, supportsImages: false }, supportsImages: false, overridden: false, enabled: true },
+  { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1048576, maxTokens: 131072, defaults: { contextWindow: 1048576, maxTokens: 131072, supportsImages: false }, supportsImages: false, overridden: false, enabled: true },
 ];
 const modelsChanged = [];
 const limitsChanged = [];
@@ -79,14 +79,16 @@ registerKeyRoutes(ctx, {
     limitsChanged.push({ id, limits });
     const row = modelRows.find((r) => r.id === id);
     if (!row) return;
-    if (limits.contextWindow === undefined && limits.maxTokens === undefined) {
+    if (limits.contextWindow === undefined && limits.maxTokens === undefined && limits.supportsImages === undefined) {
       row.contextWindow = row.defaults.contextWindow;
       row.maxTokens = row.defaults.maxTokens;
+      row.supportsImages = row.defaults.supportsImages;
       row.overridden = false;
       return;
     }
-    if (limits.contextWindow !== undefined) row.contextWindow = limits.contextWindow;
-    if (limits.maxTokens !== undefined) row.maxTokens = limits.maxTokens;
+    row.contextWindow = limits.contextWindow ?? row.defaults.contextWindow;
+    row.maxTokens = limits.maxTokens ?? row.defaults.maxTokens;
+    row.supportsImages = limits.supportsImages ?? row.defaults.supportsImages;
     row.overridden = true;
   },
   onEndpointChanged: async (id) => {
@@ -306,6 +308,18 @@ console.log('\n[route] 模型窗口/输出上限（issue #4）');
   check('恢复默认时两字段都未传',
     limitsChanged.at(-1)?.limits?.contextWindow === undefined && limitsChanged.at(-1)?.limits?.maxTokens === undefined,
     JSON.stringify(limitsChanged.at(-1)));
+
+  // 支持识图逐模型开关覆盖与恢复默认。
+  const badVision = await post(base, { action: 'set-model-limits', id: 'glm-5.2', supportsImages: 'yes' }, admin);
+  check('supportsImages 非布尔 → 400', badVision.status === 400, String(badVision.status));
+
+  const visionOn = await post(base, { action: 'set-model-limits', id: 'glm-5.2', contextWindow: '', maxTokens: '', supportsImages: true }, admin);
+  const rowVisionOn = visionOn.body.models?.find((m) => m.id === 'glm-5.2');
+  check('勾选支持识图生效并标记自定义', visionOn.status === 200 && rowVisionOn?.supportsImages === true && rowVisionOn?.overridden === true, JSON.stringify(rowVisionOn));
+
+  const visionDefault = await post(base, { action: 'set-model-limits', id: 'glm-5.2', contextWindow: '', maxTokens: '', supportsImages: false }, admin);
+  const rowVisionDef = visionDefault.body.models?.find((m) => m.id === 'glm-5.2');
+  check('设回默认 supportsImages=false 自动清除覆盖', visionDefault.status === 200 && rowVisionDef?.supportsImages === false && rowVisionDef?.overridden === false, JSON.stringify(rowVisionDef));
 }
 
 console.log('\n[route] 上游端点切换');

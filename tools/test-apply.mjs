@@ -97,6 +97,24 @@ console.log('\n[apply] 启动时序：注册必须晚于 listening');
   check('模型带 contextWindow', typeof first?.contextWindow === 'number' && first.contextWindow > 0);
   check('模型带 maxTokens', typeof first?.maxTokens === 'number' && first.maxTokens > 0);
 
+  // 识图预算跨版本契约（DSH 0.2.2 + 0.2.3+，issue #7）：不得出现 NaN。
+  check('profile 带 0.2.2 单图上限 requestImageMaxBytes', profileShape?.requestImageMaxBytes === 1_048_576, String(profileShape?.requestImageMaxBytes));
+  check('profile 带 0.2.3 单图上限 maxImageBytes', profileShape?.maxImageBytes === 1_048_576, String(profileShape?.maxImageBytes));
+  check('profile 带 0.2.3 聚合预算除数 requestImageBudgetCount', profileShape?.requestImageBudgetCount === 14, String(profileShape?.requestImageBudgetCount));
+  const allocated023 = Math.floor(profileShape.maxRequestImageBytes / profileShape.requestImageBudgetCount / 4) * 3;
+  const effective023 = Math.min(allocated023, profileShape.maxImageBytes);
+  check('按 0.2.3 公式计算的有效单图上限为 1 MiB 正整数', Number.isSafeInteger(effective023) && effective023 === 1_048_576, String(effective023));
+
+  // 识图附件接入：PiAiAdapter 必须收到 resolveAttachments 与 resolveImageAccess。
+  const fakeAttachments = { id: 'attachments-service' };
+  state.services.attachments = fakeAttachments;
+  state.services.fs = { processPathFromHostPath: (p) => `mapped:${p}` };
+  check('adapter 传入了 resolveAttachments', typeof adapter.options?.resolveAttachments === 'function');
+  check('resolveAttachments 返回宿主 attachments 服务', adapter.options?.resolveAttachments?.() === fakeAttachments);
+  check('adapter 传入了 resolveImageAccess', typeof adapter.options?.resolveImageAccess === 'function');
+  const access = adapter.options?.resolveImageAccess?.(fakeAttachments, { attachmentId: 'a1', hostPath: '/tmp/a.png' });
+  check('resolveImageAccess 正确转发 attachments 与 fs 路径映射', access?.attachments === fakeAttachments && access?.mapped === 'mapped:/tmp/a.png', JSON.stringify(access));
+
   // 释放：应关闭 shim 且不抛错。
   const dispose = async () => { for (const fn of state.effects) await fn?.(); };
   if (typeof dispose === 'function') {
@@ -133,6 +151,36 @@ console.log('\n[apply] 凭据服务可用时能从记录里装载 key');
   await new Promise((r) => setTimeout(r, 400));
   const loaded = state.logs.info.find((m) => m.includes('已装载'));
   check('日志显示已装载 2 把 key', typeof loaded === 'string' && loaded.includes('2'), JSON.stringify(state.logs.info));
+  for (const fn of state.effects) await fn?.();
+}
+
+console.log('\n[apply] 凭据记录中的逐模型 supportsImages 覆盖生效到模型 input');
+{
+  const { ctx, state } = makeCtx();
+  state.services.credentials = {
+    async readRecord(id) {
+      if (id !== 'dsh-sensenova-pool/keys-cn') return undefined;
+      return {
+        kind: 'grant',
+        payload: {
+          keys: ['sk-storedkey0001'],
+          modelLimits: {
+            'glm-5.2': { supportsImages: true },
+            'deepseek-flash': { supportsImages: false },
+          },
+        },
+      };
+    },
+    async modifyRecord() {},
+  };
+  apply(ctx, {});
+  await new Promise((r) => setTimeout(r, 400));
+  const cnReg = state.registrations.find((r) => r.routes.includes('sensenova-pool'));
+  const models = cnReg?.adapter?.profiles()?.get('sensenova-pool')?.piProvider?.getModels() ?? [];
+  const glm = models.find((m) => m.id === 'glm-5.2');
+  const ds = models.find((m) => m.id === 'deepseek-flash');
+  check('用户勾选 supportsImages=true 后 glm-5.2 声明 image 输入', JSON.stringify(glm?.input) === JSON.stringify(['text', 'image']), JSON.stringify(glm?.input));
+  check('用户取消 supportsImages=false 后 deepseek-flash 仅声明 text 输入', JSON.stringify(ds?.input) === JSON.stringify(['text']), JSON.stringify(ds?.input));
   for (const fn of state.effects) await fn?.();
 }
 

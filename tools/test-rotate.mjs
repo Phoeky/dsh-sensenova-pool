@@ -184,6 +184,36 @@ console.log('\n[10] 目录解析：上游列出的模型全部保留，并保留
   check('识别图片输入', parsed.find((m) => m.id === 'sensenova-6.8-flash-lite')?.supportsImages === true);
   check('缺 name 时回落 id', parsed.find((m) => m.id === 'sensenova-6.8-flash-lite')?.name === 'sensenova-6.8-flash-lite');
   check('内置基线非空', BUILTIN_MODELS.length > 0);
+
+  // 上游条目省略或漏报 input_modalities 时：有覆盖标记的模型以实测基线为准，其余回退基线或遵从上游。
+  const fallbackParsed = parseModelCatalog({
+    data: [
+      { id: 'sensenova-6.8-flash' },
+      { id: 'sensenova-6.8-flash-lite', input_modalities: ['text'] },
+      { id: 'deepseek-flash', input_modalities: ['text'] },
+      { id: 'kimi-k3', input_modalities: ['text'] },
+      { id: 'glm-5.3', input_modalities: ['text'] },
+    ],
+  });
+  check('缺 input_modalities 时回退基线 supportsImages=true',
+    fallbackParsed.find((m) => m.id === 'sensenova-6.8-flash')?.supportsImages === true);
+  check('缺 supported_features 时回退基线 reasoning=true',
+    fallbackParsed.find((m) => m.id === 'sensenova-6.8-flash')?.reasoning === true);
+  check('sensenova-6.8-flash-lite 实测支持识图，默认勾选且防上游漏报',
+    fallbackParsed.find((m) => m.id === 'sensenova-6.8-flash-lite')?.supportsImages === true);
+  check('deepseek-flash 实测支持识图，默认勾选且防上游漏报',
+    fallbackParsed.find((m) => m.id === 'deepseek-flash')?.supportsImages === true);
+  check('kimi-k3 实测支持识图，默认勾选且防上游漏报',
+    fallbackParsed.find((m) => m.id === 'kimi-k3')?.supportsImages === true);
+  check('glm-5.3 默认不勾选识图',
+    fallbackParsed.find((m) => m.id === 'glm-5.3')?.supportsImages === false);
+
+  const nonOverrideParsed = parseModelCatalog(
+    { data: [{ id: 'custom-vision', input_modalities: ['text'] }] },
+    [{ id: 'custom-vision', name: 'Custom', contextWindow: 262144, maxTokens: 32768, supportsImages: true, reasoning: false }],
+  );
+  check('未标覆盖时上游显式声明 input_modalities=["text"] 以上游为准',
+    nonOverrideParsed[0]?.supportsImages === false);
 }
 
 console.log('\n[10b] 窗口解析：基线可覆盖上游（issue #4）');

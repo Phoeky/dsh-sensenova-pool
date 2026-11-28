@@ -26,6 +26,13 @@ export interface SenseNovaModel {
    * 用户在设置页里给某个模型自定义的窗口优先级更高，见 index.ts 的 modelLimits。
    */
   contextWindowOverridesUpstream?: boolean;
+  /**
+   * 基线 `supportsImages` 是否**覆盖**上游 `/v1/models` 的 `input_modalities`。
+   *
+   * 只给「实测确认真实支持识图，但上游目录可能漏报 `image`」的模型打开；
+   * 默认 false（以上游为准）。打开时必须在 {@link BUILTIN_MODELS} 注明实测日期与依据。
+   */
+  supportsImagesOverridesUpstream?: boolean;
 }
 
 /**
@@ -42,16 +49,21 @@ export const BUILTIN_MODELS: readonly SenseNovaModel[] = [
   { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: false, reasoning: true },
   { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: false, reasoning: true },
   { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', contextWindow: 1048576, maxTokens: 65536, supportsImages: false, reasoning: true },
-  { id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: false, reasoning: true },
+  // 2026-11-28 真机实测（发送 64x64 纯蓝 PNG image_url）：200 OK 且准确识别为蓝色，
+  // 真实支持识图；覆盖上游避免 /v1/models 漏报 image 导致 DSH 拒绝贴图。
+  { id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: true, reasoning: true, supportsImagesOverridesUpstream: true },
   { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1048576, maxTokens: 131072, supportsImages: false, reasoning: true },
-  { id: 'kimi-k3', name: 'Kimi K3', contextWindow: 1048576, maxTokens: 65536, supportsImages: false, reasoning: true },
+  // 2026-11-28 真机实测（发送 64x64 纯蓝 PNG image_url）：200 OK 且准确识别为蓝色。
+  { id: 'kimi-k3', name: 'Kimi K3', contextWindow: 1048576, maxTokens: 65536, supportsImages: true, reasoning: true, supportsImagesOverridesUpstream: true },
   // 上游 /v1/models 对它报 context_length=262144，实测约 1M：2026-11-17 直连
   // 上游逐级加压，prompt_tokens=1,047,536 仍 200、≈1.05M 才 400 —— 边界正好落在
   // 2^20（1,048,576）。必须盖掉上游值，否则整条链路（插件 → DSH → 压缩代理）
   // 只按 256K 算，长会话在 20% 左右就开始压缩折叠（issue #4）。
-  { id: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: true, reasoning: true, contextWindowOverridesUpstream: true },
+  // 2026-11-28 真机实测支持识图，默认开启并防止上游漏报。
+  { id: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', contextWindow: 1048576, maxTokens: 65536, supportsImages: true, reasoning: true, contextWindowOverridesUpstream: true, supportsImagesOverridesUpstream: true },
   // 对照组：同样报 262144，但实测 257,013 tokens 通过、275K 档就 400 —— 这是真值。
-  { id: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash-Lite', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true },
+  // 2026-11-28 真机实测（发送 64x64 纯蓝 PNG image_url）：200 OK 且准确识别为蓝色。
+  { id: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash-Lite', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true, supportsImagesOverridesUpstream: true },
 ];
 
 // ------------------------------------------------------------------ 端点
@@ -116,8 +128,8 @@ export const DEFAULT_BASE_URL = endpointFor(DEFAULT_ENDPOINT_ID).baseUrl;
  * 证据，因此不设 `contextWindowOverridesUpstream`，以拿到 key 后刷新的上游值为准。
  */
 export const INTL_BUILTIN_MODELS: readonly SenseNovaModel[] = [
-  { id: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true },
-  { id: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash-Lite', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true },
+  { id: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true, supportsImagesOverridesUpstream: true },
+  { id: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash-Lite', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true, supportsImagesOverridesUpstream: true },
   { id: 'sensenova-6.7-flash-lite', name: 'SenseNova 6.7 Flash-Lite', contextWindow: 262144, maxTokens: 65536, supportsImages: true, reasoning: true },
   // 生图模型：上游列在 /v1/models 里，这里也照常列出（对话接口会 404）。
   { id: 'sensenova-u1-fast', name: 'SenseNova U1 Fast', contextWindow: 262144, maxTokens: 65536, supportsImages: false, reasoning: true },
@@ -387,6 +399,12 @@ function resolveContextWindow(raw: RawModelEntry, baseline: SenseNovaModel | und
   return upstream ?? baseline?.contextWindow ?? 262144;
 }
 
+function resolveSupportsImages(raw: RawModelEntry, baseline: SenseNovaModel | undefined): boolean {
+  if (baseline?.supportsImagesOverridesUpstream === true) return baseline.supportsImages;
+  if (Array.isArray(raw.input_modalities)) return raw.input_modalities.includes('image');
+  return baseline?.supportsImages ?? false;
+}
+
 /**
  * 把 `/v1/models` 的原始响应解析成目录。
  *
@@ -405,8 +423,7 @@ export function parseModelCatalog(
   for (const raw of data as RawModelEntry[]) {
     const id = typeof raw?.id === 'string' ? raw.id.trim() : '';
     if (!id) continue;
-    const modalities = Array.isArray(raw.input_modalities) ? raw.input_modalities : [];
-    const features = Array.isArray(raw.supported_features) ? raw.supported_features : [];
+    const hasFeatures = Array.isArray(raw.supported_features);
     const baseline = baselines.find((model) => model.id === id);
     // 上游 /v1/models 列什么就收什么，**不按输出模态筛掉生图模型**：用户明确要求
     // 「模型全放出来」。生图模型在对话接口上会如实返回 404，比在列表里凭空消失
@@ -419,8 +436,10 @@ export function parseModelCatalog(
         typeof raw.max_output_length === 'number' && raw.max_output_length > 0
           ? raw.max_output_length
           : baseline?.maxTokens ?? 32768,
-      supportsImages: modalities.includes('image'),
-      reasoning: features.includes('reasoning'),
+      supportsImages: resolveSupportsImages(raw, baseline),
+      reasoning: hasFeatures
+        ? (raw.supported_features as unknown[]).includes('reasoning')
+        : (baseline?.reasoning ?? false),
     });
   }
   return out;

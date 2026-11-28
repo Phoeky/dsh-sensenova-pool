@@ -19,7 +19,7 @@
 import { randomBytes } from 'node:crypto';
 
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
-import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
+import * as dshLlm from '@deepseek-ai/dsh-llm';
 import { createProvider } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import z from '@deepseek-ai/schemastery';
@@ -89,11 +89,22 @@ function defaultRpmLimitFor(endpointId: EndpointId): number {
   return ENDPOINT_RPM_LIMIT[endpointFor(endpointId).id];
 }
 
-/** 与 pi-ai 约定的本路由图片预算；与本插件无关但 profile 形状需要它。 */
+/**
+ * 与 pi-ai 约定的本路由图片预算（跨 DSH 0.2.2 / 0.2.3+ 兼容，issue #7）。
+ *
+ * - DSH 0.2.2 读取 `requestImageMaxBytes`、`maxRequestImages`、`imageOffloadCountQuantum`；
+ * - DSH 0.2.3 改为 `maxImageBytes` + 必填的 `requestImageBudgetCount`，缺省会导致
+ *   `floor(maxRequestImageBytes / undefined / 4) * 3 = NaN`，触发 INVALID_ATTACHMENT_REF。
+ * - 除数取 14：`floor(20_971_520 / 14 / 4) * 3 = 1_123_473 > 1 MiB`，使最终单图上限仍按 1 MiB 生效。
+ */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 20_971_520,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
   requestImagePixelBudget: 4_194_304,
   requestImageMaxBytes: 1_048_576,
+  maxImageBytes: 1_048_576,
+  requestImageBudgetCount: 14,
 };
 
 /** 订阅式套餐没有可计算的单价，报 0。 */
@@ -255,7 +266,7 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
    * 优先级：用户覆盖 > 目录值（目录值可能已被基线覆盖，见 catalog.ts）。
    * 逐字段回退：只改窗口时，输出上限仍取目录值。
    */
-  const modelLimits = new Map<string, { contextWindow?: number; maxTokens?: number }>();
+  const modelLimits = new Map<string, { contextWindow?: number; maxTokens?: number; supportsImages?: boolean }>();
 
   /** 正整数校验（窗口/输出上限只接受正整数）。 */
   function isPositiveInteger(value: unknown): value is number {
@@ -269,6 +280,12 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
       contextWindow: override?.contextWindow ?? model.contextWindow,
       maxTokens: override?.maxTokens ?? model.maxTokens,
     };
+  }
+
+  /** 该模型最终生效的识图能力（用户设置优先于目录值）。 */
+  function supportsImagesFor(model: SenseNovaModel): boolean {
+    const override = modelLimits.get(model.id);
+    return typeof override?.supportsImages === 'boolean' ? override.supportsImages : model.supportsImages;
   }
 
   /**
@@ -339,7 +356,12 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
           contextWindow: limits.contextWindow,
           maxTokens: limits.maxTokens,
           // 目录给出的默认值（可能已被基线覆盖上游），供「恢复默认」与占位提示。
-          defaults: { contextWindow: model.contextWindow, maxTokens: model.maxTokens },
+          defaults: {
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
+            supportsImages: model.supportsImages,
+          },
+          supportsImages: supportsImagesFor(model),
           overridden: modelLimits.has(model.id),
           enabled: !disabledModels.has(model.id),
         };
@@ -525,17 +547,20 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
       }
     }
 
-    // 模型窗口/输出上限的用户覆盖：坏条目跳过，不影响其它模型。
+    // 模型窗口/输出上限/识图能力的用户覆盖：坏条目跳过，不影响其它模型。
     modelLimits.clear();
     if (payload.modelLimits !== null && typeof payload.modelLimits === 'object') {
       for (const [id, value] of Object.entries(payload.modelLimits as Record<string, unknown>)) {
         if (typeof id !== 'string' || id.length === 0) continue;
         if (value === null || typeof value !== 'object') continue;
-        const record = value as { contextWindow?: unknown; maxTokens?: unknown };
-        const limits: { contextWindow?: number; maxTokens?: number } = {};
+        const record = value as { contextWindow?: unknown; maxTokens?: unknown; supportsImages?: unknown };
+        const limits: { contextWindow?: number; maxTokens?: number; supportsImages?: boolean } = {};
         if (isPositiveInteger(record.contextWindow)) limits.contextWindow = record.contextWindow;
         if (isPositiveInteger(record.maxTokens)) limits.maxTokens = record.maxTokens;
-        if (limits.contextWindow !== undefined || limits.maxTokens !== undefined) modelLimits.set(id, limits);
+        if (typeof record.supportsImages === 'boolean') limits.supportsImages = record.supportsImages;
+        if (limits.contextWindow !== undefined || limits.maxTokens !== undefined || limits.supportsImages !== undefined) {
+          modelLimits.set(id, limits);
+        }
       }
     }
 
@@ -628,7 +653,7 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
         api: 'openai-completions',
         provider: PROVIDER_ID,
         baseUrl,
-        input: model.supportsImages ? ['text', 'image'] : ['text'],
+        input: supportsImagesFor(model) ? ['text', 'image'] : ['text'],
         // 商汤的思考等级 —— **每个模型的合法词表不同**（issue #3）：`glm-5.3`
         // 只认 low / high / max（真机发 xhigh、none 都是 400），而 `glm-5.2`、
         // `deepseek-v4-flash` 七档全收。
@@ -675,7 +700,7 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
         provider: PROVIDER_ID,
         displayName: PROVIDER_NAME,
         streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-        retryPolicy: resolveRetryPolicy(undefined, 'dsh-sensenova-pool retryPolicy'),
+        retryPolicy: dshLlm.resolveRetryPolicy(undefined, 'dsh-sensenova-pool retryPolicy'),
         configuredMaxTokens: new Map<string, number>(),
         modelErrors: new Map<string, string>(),
         ...REQUEST_IMAGE_BUDGETS,
@@ -690,6 +715,17 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
       auth: INERT_AUTH,
       // 关键：交给 pi-ai 的是回环共享密钥，真实商汤 key 永远不出 shim。
       resolveApiKey: async () => shim.token(),
+      // 识图支持：接入宿主 durable attachment 服务与图片路径映射；缺省时任何带图请求
+      // 都会被 PiAiAdapter 直接拒收（"pi-ai image input requires the durable attachment service"）。
+      resolveAttachments: () => ctx.get?.('attachments'),
+      resolveImageAccess: (attachments: unknown, ref: unknown) =>
+        typeof dshLlm.resolveImageAttachmentAccess === 'function'
+          ? dshLlm.resolveImageAttachmentAccess(
+              attachments,
+              (hostPath: string) => ctx.get?.('fs')?.processPathFromHostPath?.(hostPath),
+              ref,
+            )
+          : undefined,
     });
     // 目录刷新后重建 profile，让模型列表立即生效。
     (adapter as any).__rebuild = () => {
@@ -911,10 +947,14 @@ function applySite(ctx: any, config: PluginConfig, site: EndpointId): void {
    */
   const handleModelLimitsChanged = async (
     id: string,
-    limits: { contextWindow?: number; maxTokens?: number },
+    limits: { contextWindow?: number; maxTokens?: number; supportsImages?: boolean },
   ): Promise<void> => {
-    if (limits.contextWindow === undefined && limits.maxTokens === undefined) modelLimits.delete(id);
-    else modelLimits.set(id, { ...limits });
+    const next: { contextWindow?: number; maxTokens?: number; supportsImages?: boolean } = {};
+    if (limits.contextWindow !== undefined) next.contextWindow = limits.contextWindow;
+    if (limits.maxTokens !== undefined) next.maxTokens = limits.maxTokens;
+    if (typeof limits.supportsImages === 'boolean') next.supportsImages = limits.supportsImages;
+    if (Object.keys(next).length === 0) modelLimits.delete(id);
+    else modelLimits.set(id, next);
     refreshCatalog();
     try {
       await saveKeys();
